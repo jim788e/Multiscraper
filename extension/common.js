@@ -35,27 +35,62 @@
     MS.captureBuffer = [];
   };
 
+  // How many responses the interceptor matched, whether or not their body was
+  // usable. When a scrape captures nothing, the difference between "the page
+  // made no feed calls" and "it made them and we could not read them" is the
+  // entire diagnosis, so adapters put this number in their error message.
+  MS.captureSeen = 0;
+
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     if (event.origin !== window.location.origin) return;
     const payload = event.data;
-    if (!payload || payload.__ms !== "capture") return;
+    if (!payload) return;
+
+    if (payload.__ms === "seen") {
+      MS.captureSeen++;
+      return;
+    }
+    if (payload.__ms !== "capture") return;
 
     // Limit buffer size to prevent memory leaks during passive browsing
     if (MS.captureBuffer.length >= 100) {
       MS.captureBuffer.shift();
     }
-    MS.captureBuffer.push({ url: payload.url, body: payload.body });
+    // Tag the page it was captured on: the buffer outlives a client-side
+    // navigation, and exporting the previous profile's posts would be worse
+    // than exporting none.
+    MS.captureBuffer.push({
+      url: payload.url,
+      body: payload.body,
+      page: (window.location && window.location.pathname) || "",
+    });
   });
+
+  // Ask the MAIN-world interceptor to replay what it captured before this
+  // listener existed — it starts at document_start, we only run at
+  // document_idle, and the first page of posts lands in between.
+  MS.replayCaptures = () => {
+    try {
+      window.postMessage({ __ms: "ready" }, window.location.origin);
+    } catch (_) {}
+  };
 
   // Inject the MAIN-world network interceptor exactly once.
   MS.ensureInterceptor = function () {
     if (MS._injected) return;
     MS._injected = true;
+    // The manifest already loads inject.js into the MAIN world at
+    // document_start; this <script> tag is the fallback for when that did not
+    // happen. Either way, ask for a replay of what was captured before now.
+    MS.replayCaptures();
     try {
       const s = document.createElement("script");
       s.src = chrome.runtime.getURL("inject.js");
-      s.onload = () => s.remove();
+      s.onload = () => {
+        s.remove();
+        MS.replayCaptures();
+      };
       (document.head || document.documentElement).appendChild(s);
     } catch (e) {
       console.warn("[Multiscraper] interceptor injection failed", e);

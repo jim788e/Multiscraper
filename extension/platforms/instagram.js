@@ -334,9 +334,13 @@
     };
   }
 
-  // Legacy path: IG's own /api/v1 endpoints. Kept as a fallback in case they
-  // come back, but as of 2026-09 web_profile_info answers 429 and feed/user
-  // serves an HTML block page, so scrapeViaCapture() is what actually runs.
+  // Legacy path: IG's own /api/v1 endpoints. NOT wired into scrape() any more.
+  // 2026-09 they answered 429 / HTML block pages; as of 2026-11 the whole
+  // namespace answers 404 (web_profile_info, web/search/topsearch and
+  // feed/user alike), so calling it only buried the real failure under
+  // "Instagram request failed: HTTP 404". Kept, with its tests, because its
+  // 429 and HTML-block handling is the part worth having back if IG ever
+  // restores the endpoints.
   async function scrapeViaApi(opts, onProgress, shouldStop) {
     let user = null;
     const total = () =>
@@ -412,10 +416,11 @@
 
   // --- Scroll-and-capture (primary path) ------------------------------------
   //
-  // Instagram retired the /api/v1 endpoints this adapter was built on: as of
-  // 2026-09 web_profile_info answers 429 on the very first call and feed/user
-  // returns an HTML block page with status 200. Verified from inside a live
-  // logged-in tab, so it is not a rate limit we can wait out.
+  // Instagram retired the /api/v1 endpoints this adapter was built on: in
+  // 2026-09 web_profile_info answered 429 on the very first call and feed/user
+  // returned an HTML block page with status 200; by 2026-11 the whole namespace
+  // answers 404. Verified from inside a live logged-in tab, so it is not a rate
+  // limit we can wait out.
   //
   // The profile page itself pages posts with POST /graphql/query
   // (PolarisProfilePostsTabContentQuery_connection) over XHR. Replaying that by
@@ -425,43 +430,115 @@
   // that inject.js captures. Nothing we send can be fingerprinted, because we
   // send nothing.
 
-  // Pull media items out of a captured response. The GraphQL connection is
-  // matched on shape rather than on its name (`xdt_api__v1__feed__user_
-  // timeline_graphql_connection`), because Instagram renames these regularly.
-  function itemsFromCapture(body) {
-    if (!body) return [];
-    if (Array.isArray(body.items)) return body.items; // legacy /api/v1 shape
-    if (!body.data) return [];
+  // A profile page carries connections that aren't posts (suggested accounts,
+  // reels trays, follower lists); keep only things shaped like media.
+  function looksLikeMedia(node) {
+    return !!(
+      node &&
+      typeof node === "object" &&
+      (node.code || node.image_versions2 || node.media_type != null)
+    );
+  }
+
+  // Pull media items out of a captured response, matching on shape at any
+  // depth. Instagram renames the connection (`xdt_api__v1__feed__user_
+  // timeline_graphql_connection` today), moves it between endpoints, and nests
+  // it differently per route; the page's own preloaded JSON wraps the very same
+  // payload in Relay's cache envelope several levels down. A fixed path finds
+  // none of that, which is how capture broke.
+  function itemsFromCapture(body, depth) {
+    const d = depth || 0;
+    if (!body || typeof body !== "object" || d > 12) return [];
     const out = [];
-    for (const value of Object.values(body.data)) {
-      if (value && Array.isArray(value.edges)) {
-        for (const edge of value.edges) {
-          const node = edge && edge.node;
-          // A profile page also loads connections that aren't posts (suggested
-          // accounts, reels trays); keep only things shaped like media.
-          if (node && (node.code || node.image_versions2 || node.media_type != null)) out.push(node);
-        }
+    if (Array.isArray(body)) {
+      for (const v of body) out.push(...itemsFromCapture(v, d + 1));
+      return out;
+    }
+    if (Array.isArray(body.edges)) {
+      for (const edge of body.edges) {
+        const node = edge && edge.node;
+        if (looksLikeMedia(node)) out.push(node);
       }
+    }
+    if (Array.isArray(body.items)) {
+      for (const it of body.items) if (looksLikeMedia(it)) out.push(it);
+    }
+    for (const [k, v] of Object.entries(body)) {
+      // Don't descend into the nodes we just took: a carousel's children would
+      // come back as posts of their own.
+      if (k === "edges" || k === "items") continue;
+      if (v && typeof v === "object") out.push(...itemsFromCapture(v, d + 1));
     }
     return out;
   }
 
-  function drainCaptured(seen, posts, opts) {
-    let added = 0;
-    for (const cap of MS.captureBuffer.splice(0)) {
-      for (const item of itemsFromCapture(cap.body)) {
-        const n = normalize(item);
-        // Guard against posts from someone else's connection on the same page.
-        const author = (n["Post Author"] || "").toLowerCase();
-        if (opts.username && author && author !== opts.username.toLowerCase()) continue;
-        if (!n.id || seen.has(n.id)) continue;
-        seen.add(n.id);
-        posts.push(n);
-        added++;
-        if (opts.maxPosts && posts.length >= opts.maxPosts) return added;
+  // The profile page ships its first batch of posts inside the preloaded JSON
+  // blobs Relay writes into the document. Reading those gives real posts even
+  // when the network interceptor catches nothing at all — and it is the only
+  // source left that no endpoint change can take away.
+  function postsFromPageJson(done) {
+    const out = [];
+    try {
+      for (const el of document.querySelectorAll('script[type="application/json"]')) {
+        // These blobs run to hundreds of KB and the scrape re-scans on every
+        // scroll round; parse each one once.
+        if (done) {
+          if (done.has(el)) continue;
+          done.add(el);
+        }
+        const text = el.textContent || "";
+        if (!/"(edges|items)"\s*:\s*\[/.test(text)) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+        } catch (_) {
+          continue;
+        }
+        out.push(...itemsFromCapture(parsed));
       }
+    } catch (_) {}
+    return out;
+  }
+
+  function absorb(items, seen, posts, opts) {
+    let added = 0;
+    for (const item of items) {
+      const n = normalize(item);
+      // Guard against posts from someone else's connection on the same page.
+      const author = (n["Post Author"] || "").toLowerCase();
+      if (opts.username && author && author !== opts.username.toLowerCase()) continue;
+      if (!n.id || seen.has(n.id)) continue;
+      seen.add(n.id);
+      posts.push(n);
+      added++;
+      if (opts.maxPosts && posts.length >= opts.maxPosts) break;
     }
     return added;
+  }
+
+  function drainCaptured(seen, posts, opts) {
+    let added = 0;
+    const here = String((location && location.pathname) || "").toLowerCase();
+    for (const cap of MS.captureBuffer.splice(0)) {
+      // The buffer outlives a client-side navigation, so a response recorded on
+      // another profile must not end up in this export.
+      const page = String(cap.page || "").toLowerCase();
+      if (page && here && !here.startsWith(page) && !page.startsWith(here)) continue;
+      added += absorb(itemsFromCapture(cap.body), seen, posts, opts);
+      if (opts.maxPosts && posts.length >= opts.maxPosts) break;
+    }
+    return added;
+  }
+
+  // Instagram loads the next page when the grid's sentinel comes into view.
+  // Stepping down a screen and a half at a time triggers that the way a reader
+  // would; jumping straight to the bottom is the nudge for when stepping stops
+  // moving the page at all.
+  function scrollDown(toBottom) {
+    try {
+      if (toBottom) window.scrollTo(0, document.body.scrollHeight);
+      else window.scrollTo(0, (window.scrollY || 0) + (window.innerHeight || 800) * 1.5);
+    } catch (_) {}
   }
 
   // /username/ from a profile URL, ignoring reserved first-level paths. Used
@@ -493,7 +570,6 @@
 
   async function scrapeViaCapture(opts, onProgress, shouldStop) {
     MS.ensureInterceptor();
-    MS.flushBuffer();
 
     const posts = [];
     const seen = new Set();
@@ -505,24 +581,47 @@
 
     tick("Reading posts from the page…");
 
+    // Count what the page already has before scrolling a single pixel: its
+    // preloaded JSON, plus anything the interceptor caught while the profile
+    // was open. The buffer is no longer flushed first — the first page of posts
+    // is fetched on load, long before anyone opens the popup, and throwing it
+    // away meant a profile that was already scrolled yielded nothing at all.
+    const parsedBlobs = typeof WeakSet === "function" ? new WeakSet() : null;
+    absorb(postsFromPageJson(parsedBlobs), seen, posts, opts);
+    drainCaptured(seen, posts, opts);
+    tick();
+
     // Scroll to make Instagram request the next page; harvest what comes back.
     // Six idle rounds is the same terminator the TikTok adapter uses.
     while (idleRounds < 6) {
       if (shouldStop()) break;
-      window.scrollTo(0, document.body.scrollHeight);
+      if (opts.maxPosts && posts.length >= opts.maxPosts) break;
+      scrollDown(idleRounds > 0);
       await MS.sleep(1200 + Math.random() * 600);
       const before = posts.length;
       drainCaptured(seen, posts, opts);
+      absorb(postsFromPageJson(parsedBlobs), seen, posts, opts);
       tick();
-      if (opts.maxPosts && posts.length >= opts.maxPosts) break;
       idleRounds = posts.length === before ? idleRounds + 1 : 0;
     }
     drainCaptured(seen, posts, opts);
     if (opts.maxPosts && posts.length > opts.maxPosts) posts.length = opts.maxPosts;
 
     const first = posts[0] || {};
+    // Reading fewer posts than the profile advertises is not an error, but it
+    // is not a complete export either — say so instead of letting the file look
+    // finished.
+    const short =
+      posts.length && !opts.maxPosts && total != null && posts.length < total;
     return {
       platform: "instagram",
+      warning: short
+        ? "Instagram stopped sending posts after " +
+          posts.length +
+          " of " +
+          total +
+          ". Scroll the profile further yourself, then run the export again to pick up the rest."
+        : null,
       profile: {
         username: opts.username || first["Post Author"] || "",
         full_name: first["Post Author Full Name"] || "",
@@ -552,10 +651,21 @@
     const result = await scrapeViaCapture({ ...opts, username: onPage }, onProgress, shouldStop);
     if (result.posts.length || shouldStop()) return result;
 
-    // Nothing captured — the page made no post requests we could read. Fall
-    // back to the old API path, which still reports its own failure clearly.
-    onProgress({ collected: 0, total: null, profile: opts.username, status: "Nothing captured — trying Instagram's API…" });
-    return scrapeViaApi({ ...opts, username: onPage }, onProgress, shouldStop);
+    // Nothing to export. There is no API path left to fall back to: as of
+    // 2026-11 every /api/v1 endpoint this adapter used answers 404, so running
+    // scrapeViaApi() here only replaced a real explanation with "HTTP 404".
+    const seenCalls = MS.captureSeen || 0;
+    throw new Error(
+      "Couldn't read any posts from this page. " +
+        (seenCalls
+          ? "Instagram answered " +
+            seenCalls +
+            " feed request(s), but none of them carried posts this version understands — it may have changed its format again. "
+          : "Instagram's post grid made no request the extension could read. ") +
+        "Reload @" +
+        onPage +
+        "'s profile, wait for the grid of posts to appear, then run the export again. If the grid is empty for you too, there are no posts here you can view."
+    );
   }
 
   MS.instagram = {

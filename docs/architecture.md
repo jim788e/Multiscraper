@@ -215,4 +215,6 @@ sequenceDiagram
 
 | Sender | Receiver | Window Message Payload | Description |
 | --- | --- | --- | --- |
-| **Injected Script** (MAIN) | **Common JS** (Isolated) | `{ __ms: "capture", url: string, body: object }` | Sent via `window.postMessage` when a matched network request is intercepted by [`inject.js`](file:///d:/dev/Multiscraper/extension/inject.js). |
+| **Injected Script** (MAIN) | **Common JS** (Isolated) | `{ __ms: "capture", url: string, body: object }` | Sent via `window.postMessage` when a matched network request is intercepted by [`inject.js`](file:///d:/dev/Multiscraper/extension/inject.js). Replayed on request, since the interceptor starts at `document_start` and the listener only at `document_idle`. |
+| **Injected Script** (MAIN) | **Common JS** (Isolated) | `{ __ms: "seen", url: string }` | Sent for every URL match, usable body or not; counted into `MS.captureSeen` so a scrape that captures nothing can say which of the two failures it was. |
+| **Common JS** (Isolated) | **Injected Script** (MAIN) | `{ __ms: "ready" }` | Asks the interceptor to re-send its replay buffer, so responses made during page load are not lost. |

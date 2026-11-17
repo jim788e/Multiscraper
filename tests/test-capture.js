@@ -49,10 +49,13 @@ function loadAdapter(opts) {
       createElement: () => ({ remove() {} }),
       head: { appendChild() {} },
       documentElement: { appendChild() {} },
-      querySelectorAll: (sel) =>
-        sel.includes("application/json") && o.mediaCount != null
-          ? [{ textContent: '{"media_count":' + o.mediaCount + '}' }]
-          : [],
+      querySelectorAll: (sel) => {
+        if (!sel.includes("application/json")) return [];
+        const out = [];
+        if (o.mediaCount != null) out.push({ textContent: '{"media_count":' + o.mediaCount + '}' });
+        if (o.pageJson) out.push({ textContent: JSON.stringify(o.pageJson) });
+        return out;
+      },
     },
     location: (() => {
       const pathname = o.pathname || "/bravozaxaroplasteio/";
@@ -64,7 +67,8 @@ function loadAdapter(opts) {
   sandbox.window.scrollTo = () => {
     // Each scroll delivers the next captured page, the way the page's own XHR
     // would land in the buffer.
-    if (scrolls < PAGES.length) sandbox.window.MS.captureBuffer.push({ url: "/graphql/query", body: PAGES[scrolls] });
+    const pages = o.pages || PAGES;
+    if (scrolls < pages.length) sandbox.window.MS.captureBuffer.push({ url: "/graphql/query", body: pages[scrolls] });
     scrolls++;
   };
   vm.createContext(sandbox);
@@ -136,6 +140,50 @@ function assert(cond, label) {
   strayHarness.MS.captureBuffer.push({ url: "/graphql/query", body: connection([node(99, "someone_else")], null) });
   const stray = await strayHarness.MS.instagram.scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false);
   assert(!stray.posts.some((p) => p["Post Author"] === "someone_else"), "drops posts belonging to another account");
+
+  // --- Posts already on the page count before we scroll --------------------
+  //
+  // The first batch is fetched while the profile loads, long before anyone
+  // opens the popup. Relay leaves that payload in the document's preloaded
+  // JSON, wrapped several levels deep in its cache envelope. Reading it is what
+  // keeps the export working through an endpoint change, so it is tested on its
+  // own, with no network capture available at all.
+  const relayEnvelope = {
+    require: [["RelayPrefetchedStreamCache", "next", [], ["id", { __bbox: { result: connection([node(7, "bravozaxaroplasteio")], null) } }]]],
+  };
+  const fromPage = await loadAdapter({ pages: [], pageJson: relayEnvelope }).MS.instagram
+    .scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false);
+  assert(fromPage.posts.length === 1 && fromPage.posts[0]["Post URL"].includes("CODE7"),
+    "reads the posts the page preloaded, with no network capture at all");
+  assert(itemsFromCapture(relayEnvelope).length === 1, "finds the connection inside Relay's cache envelope");
+
+  // --- Captures from before the scrape started are kept --------------------
+  const preloaded = loadAdapter({ pages: [] });
+  preloaded.MS.captureBuffer.push({ url: "/graphql/query", body: connection([node(8, "bravozaxaroplasteio")], null), page: "/bravozaxaroplasteio/" });
+  const kept = await preloaded.MS.instagram.scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false);
+  assert(kept.posts.length === 1, "keeps what was captured before the scrape started (got " + kept.posts.length + ")");
+
+  // A response recorded while another profile was open must not leak in.
+  const otherPage = loadAdapter({ pages: [] });
+  otherPage.MS.captureBuffer.push({ url: "/graphql/query", body: connection([node(9, "")], null), page: "/someoneelse/" });
+  let leaked = null;
+  await otherPage.MS.instagram
+    .scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false)
+    .catch((e) => (leaked = e));
+  assert(leaked, "drops captures recorded while a different profile was open");
+
+  // --- Nothing to export: say what happened, don't call a dead API ---------
+  let empty = null;
+  await loadAdapter({ pages: [] }).MS.instagram
+    .scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false)
+    .catch((e) => (empty = e));
+  assert(empty && /reload/i.test(empty.message), "explains what to do when the page yields no posts");
+  assert(empty && !/404|HTTP/.test(empty.message), "stops hiding the cause behind the dead API's status code");
+
+  // --- A short export is flagged rather than passed off as complete --------
+  const partial = await loadAdapter({ mediaCount: 40 }).MS.instagram
+    .scrape({ username: "bravozaxaroplasteio", maxPosts: 0 }, () => {}, () => false);
+  assert(partial.warning && /40/.test(partial.warning), "warns when fewer posts came back than the profile advertises");
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

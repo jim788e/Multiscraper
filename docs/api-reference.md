@@ -26,8 +26,16 @@ An array of string keys representing the target export schema for social platfor
 - **Description**: Utility wrapper around `setTimeout` to await rate-limit backoffs.
 
 ### `MS.captureBuffer`
-- **Type**: `Array<{ url: string, body: object }>`
-- **Description**: Intermediate ring buffer (bounded to 100 entries) fed by `inject.js` via `window.postMessage`. TikTok and other scroll-and-capture adapters query and drain this buffer on each page scroll interval.
+- **Type**: `Array<{ url: string, body: object, page: string }>`
+- **Description**: Intermediate ring buffer (bounded to 100 entries) fed by `inject.js` via `window.postMessage`. Scroll-and-capture adapters drain it on each page scroll interval. `page` records the `location.pathname` the response was captured on, so an adapter can drop anything recorded before a client-side navigation instead of exporting the previously-viewed profile's posts.
+
+### `MS.captureSeen`
+- **Type**: `number`
+- **Description**: How many responses the interceptor matched by URL during this page's lifetime, whether or not their body was usable. When a scrape captures nothing, this is what separates "the page made no feed request we could read" from "it did, and the payload changed shape" — the Instagram adapter puts it in its failure message.
+
+### `MS.replayCaptures()`
+- **Returns**: `void`
+- **Description**: Posts `{ __ms: "ready" }` to the MAIN world, asking `inject.js` to re-send its replay buffer. `inject.js` runs at `document_start` and the content script only at `document_idle`; without this, every response the page made while loading — including its first page of posts — would be captured and then dropped.
 
 ### `MS.flushBuffer()`
 - **Returns**: `void`
@@ -35,7 +43,7 @@ An array of string keys representing the target export schema for social platfor
 
 ### `MS.ensureInterceptor()`
 - **Returns**: `void`
-- **Description**: Injects `inject.js` as a `<script>` tag into the active page's DOM. Execution is guarded by `MS._injected` to run exactly once per tab instance.
+- **Description**: Fallback injector. `inject.js` is normally loaded by the manifest as a `world: "MAIN"` content script at `document_start`; this appends it as a `<script>` tag if that did not happen. Guarded by `MS._injected` to run once per tab, and by `window.__msPatched` in the page world so the two routes never double-patch. Requests a capture replay either way.
 
 ### `MS.toExportRow(post, keys)`
 - **Parameters**:
@@ -111,9 +119,11 @@ interface ScrapeResult {
   - `resolveUser(username)`: Retrieves profile metadata and user ID via `/api/v1/users/web_profile_info/?username=...`, falling back to `/api/v1/web/search/topsearch/` and the profile page HTML. While rate-limited the HTML lookup is tried first, since it is not an `/api/` call and is usually still served.
   - `htmlBlockKind(text)`: Classifies an HTML body served in place of JSON as `challenge`, `login`, or `block` (the throttling interstitial), so a soft block is retried and an auth wall is explained rather than surfacing as a JSON parse error.
   - `report(status)`: Per-scrape hook that pushes human-readable waiting states (rate-limit countdown, lookup retry) into the popup progress message.
-  - `scrape(opts, onProgress, shouldStop)`: **Primary path.** Verifies the tab is showing the requested profile, then scroll-and-capture: auto-scrolls and harvests the page's own `/graphql/query` responses via `inject.js`. Falls back to `scrapeViaApi` only if nothing is captured.
-  - `itemsFromCapture(body)`: Extracts media nodes from a captured response. Finds the GraphQL connection by shape (any object with an `edges` array) rather than by name, since Instagram renames it regularly; also accepts the legacy `items` array.
-  - `scrapeViaApi(opts, onProgress, shouldStop)`: Legacy `/api/v1` path, kept as a fallback. Blocked by Instagram as of 2026-09 (see `docs/architecture.md`).
+  - `scrape(opts, onProgress, shouldStop)`: **The only path.** Verifies the tab is showing the requested profile, then scroll-and-capture: seeds from the page's preloaded JSON, auto-scrolls, and harvests the page's own feed responses via `inject.js`. If nothing can be read it throws an explanation (reload the profile, let the grid appear, retry) that includes `MS.captureSeen`; it no longer calls `scrapeViaApi`, whose 404s only masked the real cause.
+  - `itemsFromCapture(body, depth)`: Extracts media nodes from any payload, matching on shape at any depth (bounded to 12) rather than on a connection name or a fixed path — Instagram renames the connection, moves it between endpoints, and the page's preloaded JSON nests the same payload inside Relay's cache envelope. Accepts both GraphQL `edges` and the legacy `items` array, and keeps only nodes shaped like media.
+  - `postsFromPageJson()`: Reads posts out of the document's `script[type="application/json"]` blobs, so the first batch is exported even when no network response is captured at all.
+  - `scrollDown(toBottom)`: Steps the page down a screen and a half to trip Instagram's "load more" sentinel; jumps to `document.body.scrollHeight` only on a round that brought nothing new.
+  - `scrapeViaApi(opts, onProgress, shouldStop)`: Legacy `/api/v1` path, **no longer wired into `scrape()`**. As of 2026-11 `users/web_profile_info`, `web/search/topsearch` and `feed/user` all answer `404`. Kept, with its tests, for the day those endpoints return.
   - `feedPage(userId, maxId)`: Retrieves feed increments from `/api/v1/feed/user/{userId}/?count=12` (legacy).
   - `normalize(item)`: Extracts highest-resolution media candidates, carousel slides, captions, and hidden likes/comments counts.
 
@@ -189,7 +199,10 @@ The background service worker executes media downloads and applies dynamic netwo
 Injected into the target page's **MAIN world** to intercept network calls that require browser-generated security tokens:
 
 - **Hooked APIs**: `window.fetch` and `XMLHttpRequest.prototype.send`.
-- **URL Filters**: Matches `/(\/api\/v1\/feed\/user\/|\/graphql\/query|\/api\/post\/item_list|xdt_api__v1__feed)/i`.
+- **Load point**: Declared in the manifest as a `world: "MAIN"` content script at `document_start`, so the patch is in place before the site's own bundle makes its first request. A replay buffer (60 entries) is re-sent when the content script posts `{ __ms: "ready" }`.
+- **URL Filters**: Matches `/(graphql|\/api\/v1\/feed\/|\/api\/v1\/clips\/|\/api\/post\/item_list|xdt_api__v1__)/i` — deliberately wide, because Instagram keeps moving the profile grid between endpoints. Noise is kept out by a body check for `"edges"` / `"items"` rather than by a narrow path.
+- **Streamed replies**: Bodies that fail `JSON.parse()` as a whole are re-read as newline-delimited JSON objects, the form Meta uses for `@defer` responses.
+- **Diagnostics**: Every URL match also posts `{ __ms: "seen", url }`, counted into `MS.captureSeen`, whether or not the body was usable.
 - **Memory Safety**: Uses a private `WeakMap` (`xhrUrlMap`) for XHR URL tracking to prevent prototype pollution or object mutation.
 - **Dispatch**: Posts intercepted JSON data to the isolated world via `window.postMessage` restricted strictly to `window.location.origin`.
 

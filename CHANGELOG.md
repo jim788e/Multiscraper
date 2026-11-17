@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-17
+
+Minor bump, not a patch: the interceptor now loads from the manifest as a
+MAIN-world content script at `document_start`, which changes how the extension
+attaches to a page, and the legacy `/api/v1` path is no longer part of a scrape
+at all.
+
+### Fixed
+- **`Instagram request failed: HTTP 404`** ([`extension/platforms/instagram.js`](file:///d:/dev/Multiscraper/extension/platforms/instagram.js), [`extension/inject.js`](file:///d:/dev/Multiscraper/extension/inject.js), [`extension/manifest.json`](file:///d:/dev/Multiscraper/extension/manifest.json)). Scroll-and-capture came back empty, and the scrape then fell through to the legacy `/api/v1` path, which now answers **404** on every endpoint it uses — `users/web_profile_info`, `web/search/topsearch` and `feed/user` alike. So the one message the user got named a dead fallback instead of the real failure. Four changes, each of which makes capture survive a different way Instagram can break it:
+  - **The interceptor now loads at `document_start` in the MAIN world**, declared in the manifest instead of injected by `<script>` tag at `document_idle`. It is patched in before Instagram's own bundle makes its first request. Because the content script only starts listening at `document_idle`, [`inject.js`](file:///d:/dev/Multiscraper/extension/inject.js) keeps a replay buffer and re-sends it when the content script pings `__ms: "ready"` — otherwise the first page of posts, fetched during page load, was captured and then thrown away.
+  - **The URL filter is no longer pinned to one path.** Instagram has moved the profile grid between `/graphql/query`, `/api/graphql/` and `/api/v1/feed/user/`; matching one of them is how capture stops working with no error anywhere. The filter is wide, and a cheap body check (`"edges"` / `"items"`) keeps unrelated traffic out of the buffer.
+  - **Streamed replies are parsed.** Meta sends some GraphQL responses as several newline-delimited JSON objects (`@defer`); `JSON.parse()` on the whole body throws, and a full page of posts was dropped silently.
+  - **The posts the page already loaded are read from its preloaded JSON.** Relay leaves the first batch in the document's `script[type="application/json"]` blobs, wrapped several levels deep in its cache envelope. `itemsFromCapture()` now matches a connection by shape at any depth rather than at a fixed path, so the same parser reads both captured responses and the page's own payload. This is the one source no endpoint change can take away.
+- **The capture buffer is no longer flushed when a scrape starts.** The first page of posts is fetched when the profile loads, long before the popup is opened; discarding it meant an already-scrolled profile yielded nothing. Captures are tagged with the page they were recorded on, so a response from a previously-viewed profile still cannot leak into the export.
+- **Scrolling steps down the page** (a screen and a half at a time, jumping to the bottom only when a round brings nothing new) instead of always teleporting to `scrollHeight`, which does not reliably trip Instagram's "load more" sentinel.
+
+### Changed
+- **The legacy `/api/v1` path is no longer wired into `scrape()`.** It is kept, with its tests, for the day Instagram restores those endpoints, but running it could only replace a real explanation with a status code. When nothing can be read, the error now says what to do — reload the profile, let the grid appear, run the export again — and reports how many feed responses Instagram actually sent, which is the difference between "the page made no request we could read" and "it did, and the format changed again".
+- **A short export is flagged.** If fewer posts come back than the profile's own post count, the result carries a warning instead of looking complete.
+
+### Added
+- [`tests/test-intercept.js`](file:///d:/dev/Multiscraper/tests/test-intercept.js): covers [`inject.js`](file:///d:/dev/Multiscraper/extension/inject.js) directly — the URL gate across all three endpoints Instagram has used, the body gate, multi-chunk streamed replies, and the ready/replay handshake.
+- [`tests/test-capture.js`](file:///d:/dev/Multiscraper/tests/test-capture.js): reading posts out of Relay's preloaded JSON with no network capture at all, keeping captures from before the scrape started, dropping captures recorded on another profile, the short-export warning, and the no-posts error (asserted *not* to mention an HTTP status).
+
 ## [0.4.0] - 2026-09-21
 
 Version bump only — no code changes since 0.3.3. The minor bump marks the
